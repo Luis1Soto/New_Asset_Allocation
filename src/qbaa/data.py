@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from qbaa.config import QBAAConfig
+from qbaa.ft_data import ft_data_available, load_ft_panel, resolve_ft_data_dir
 
 FILE_TICKER_ALIASES = {
     "ABDE": "ADBE",
@@ -60,6 +61,7 @@ class MarketData:
     market: pd.Series
     cash: pd.Series | None
     diagnostics: dict
+    aux_prices: pd.DataFrame | None = None
 
 
 def parse_factset_period(label: object) -> pd.Timestamp | pd.NaT:
@@ -179,8 +181,35 @@ def _read_supplement(path: Path) -> pd.DataFrame:
     return extra.sort_index()
 
 
+def _overlay_prices(base: pd.DataFrame, extra: pd.DataFrame, skip: set[str] | None = None) -> tuple[pd.DataFrame, list[str], list[str]]:
+    prices = base.copy()
+    added, completed = [], []
+    skip = skip or set()
+    if extra.empty:
+        return prices, added, completed
+    union = prices.index.union(extra.index).sort_values()
+    prices = prices.reindex(union)
+    extra = extra.reindex(union)
+    for col in extra.columns:
+        if col in skip:
+            continue
+        if col not in prices.columns:
+            prices[col] = extra[col]
+            added.append(col)
+        else:
+            # FT pisa donde tiene dato; el resto conserva la fuente local.
+            prices[col] = extra[col].combine_first(prices[col])
+            completed.append(col)
+    return prices, added, completed
+
+
 def load_price_panel(config: QBAAConfig) -> tuple[pd.DataFrame, pd.Series, pd.Series | None, dict]:
-    """Construye el panel de Adj Close y las series de mercado y caja."""
+    """Construye el panel de retorno total y las series de mercado y caja.
+
+    Si ``ft_data_dir`` o ``FT_DATA_DIR`` apunta a un caché FT legible, se lee
+    en solo lectura y se reconstruye total return. Si no, se usa
+    ``Data/prices.csv`` más el suplemento local.
+    """
     primary = _read_primary_prices(config.resolved_prices_csv())
     supplement = _read_supplement(config.resolved_supplement_csv())
 
@@ -199,6 +228,23 @@ def load_price_panel(config: QBAAConfig) -> tuple[pd.DataFrame, pd.Series, pd.Se
                 prices[col] = prices[col].combine_first(supplement[col])
                 replaced.append(col)
 
+    ft_root = resolve_ft_data_dir(config.ft_data_dir)
+    ft_used = False
+    ft_tickers: list[str] = []
+    if ft_root is not None and ft_data_available(ft_root):
+        ft_panel = load_ft_panel(None, ft_root, total_return=config.total_return)
+        if not ft_panel.empty:
+            prices, ft_added, ft_completed = _overlay_prices(prices, ft_panel)
+            added.extend(ft_added)
+            replaced.extend(ft_completed)
+            ft_used = True
+            ft_tickers = sorted(ft_panel.columns.tolist())
+            for col in ft_panel.columns:
+                if col not in supplement.columns:
+                    supplement[col] = ft_panel[col]
+                else:
+                    supplement[col] = ft_panel[col].combine_first(supplement[col])
+
     prices = prices.sort_index()
     prices = prices.loc[~prices.index.duplicated(keep="last")]
     # Solo días hábiles presentes en la fuente. Nunca bfill.
@@ -206,6 +252,8 @@ def load_price_panel(config: QBAAConfig) -> tuple[pd.DataFrame, pd.Series, pd.Se
 
     if config.market_ticker in supplement.columns:
         market = supplement[config.market_ticker].rename(config.market_ticker)
+    elif config.market_ticker in prices.columns:
+        market = prices[config.market_ticker].rename(config.market_ticker)
     elif config.benchmark_ticker in supplement.columns:
         market = supplement[config.benchmark_ticker].rename(config.market_ticker)
     else:
@@ -215,20 +263,30 @@ def load_price_panel(config: QBAAConfig) -> tuple[pd.DataFrame, pd.Series, pd.Se
         market = (1.0 + market).cumprod().rename("EW_UNIVERSE")
 
     cash = None
-    if "BIL" in supplement.columns:
+    cash_name = config.cash_proxy if hasattr(config, "cash_proxy") else "BIL"
+    if cash_name in supplement.columns:
+        cash = supplement[cash_name].rename(cash_name)
+    elif cash_name in prices.columns:
+        cash = prices[cash_name].rename(cash_name)
+    elif "BIL" in supplement.columns:
         cash = supplement["BIL"].rename("BIL")
 
     diagnostics = {
         "primary_tickers": sorted(primary.columns.tolist()),
-        "supplement_added": sorted(added),
-        "supplement_completed": sorted(replaced),
+        "supplement_added": sorted(set(added)),
+        "supplement_completed": sorted(set(replaced)),
         "n_price_tickers": int(prices.shape[1]),
-        "price_start": str(prices.index.min().date()),
-        "price_end": str(prices.index.max().date()),
+        "price_start": str(prices.index.min().date()) if len(prices) else None,
+        "price_end": str(prices.index.max().date()) if len(prices) else None,
         "n_trading_days": int(len(prices)),
-        "weekend_rows": int((prices.index.day_of_week >= 5).sum()),
+        "weekend_rows": int((prices.index.day_of_week >= 5).sum()) if len(prices) else 0,
         "market_source": str(market.name),
         "cash_available": cash is not None,
+        "ft_data_dir": str(ft_root) if ft_root is not None else None,
+        "ft_used": ft_used,
+        "ft_tickers": ft_tickers,
+        "price_source": "ft_total_return" if ft_used else "local_adj_close",
+        "total_return": bool(config.total_return),
     }
     return prices, market, cash, diagnostics
 
@@ -267,6 +325,21 @@ def load_market_data(config: QBAAConfig | None = None) -> MarketData:
     missing_prices = sorted(funded - priced)
     missing_fundamentals = sorted(priced - funded)
 
+    supplement = _read_supplement(config.resolved_supplement_csv())
+    aux_cols = {}
+    for col in list(dict.fromkeys(list(supplement.columns) + list(prices.columns))):
+        if col in supplement.columns:
+            aux_cols[col] = supplement[col].reindex(prices.index)
+        elif col in prices.columns:
+            aux_cols[col] = prices[col].reindex(prices.index)
+    ft_root = resolve_ft_data_dir(config.ft_data_dir)
+    if ft_root is not None and ft_data_available(ft_root):
+        ft_panel = load_ft_panel(None, ft_root, total_return=config.total_return)
+        for col in ft_panel.columns:
+            ft_series = ft_panel[col].reindex(prices.index)
+            aux_cols[col] = ft_series.combine_first(aux_cols[col]) if col in aux_cols else ft_series
+    aux = pd.DataFrame(aux_cols, index=prices.index)
+
     diagnostics = {
         **price_diag,
         "fundamental_tickers": fundamentals.tickers,
@@ -274,6 +347,7 @@ def load_market_data(config: QBAAConfig | None = None) -> MarketData:
         "fundamentals_without_adj_close": missing_prices,
         "prices_without_fundamentals": missing_fundamentals,
         "publication_lag_days": config.publication_lag_days,
+        "aux_tickers": sorted(aux.columns.tolist()),
         "survivorship_note": (
             "El universo FactSet es estático y corresponde a nombres que "
             "seguían cubiertos hacia 2024. No incluye empresas quebradas, "
@@ -287,6 +361,7 @@ def load_market_data(config: QBAAConfig | None = None) -> MarketData:
         market=market,
         cash=cash,
         diagnostics=diagnostics,
+        aux_prices=aux,
     )
 
 

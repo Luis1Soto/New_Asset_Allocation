@@ -19,6 +19,7 @@ Sigue las notebooks en orden. Todas corren **sin internet**, con los datos local
 | [`notebooks/02_senal_canario_y_momentum.ipynb`](notebooks/02_senal_canario_y_momentum.ipynb) | Beta rolling causal, canario unificado, `ret12` vs `SMA12` vs `13612W` |
 | [`notebooks/03_seleccion_fundamental_piotroski.ipynb`](notebooks/03_seleccion_fundamental_piotroski.ipynb) | F-Score point-in-time, empates y auditoría de selección |
 | [`notebooks/04_optimizacion_y_backtest_limpio.ipynb`](notebooks/04_optimizacion_y_backtest_limpio.ipynb) | Sortino / semivarianza reales, costos, deriva de pesos y métricas honestas |
+| [`notebooks/05_laboratorio_tactico_y_datos_ft.ipynb`](notebooks/05_laboratorio_tactico_y_datos_ft.ipynb) | Caché FT de solo lectura, frecuencias desacopladas, rejilla táctica, IS/OOS y timing luck |
 
 Documento de estudio sobre Keller después de BAA: [`docs/estudio_keller_despues_de_baa.md`](docs/estudio_keller_despues_de_baa.md) y [`docs/estudio_keller_despues_de_baa.pdf`](docs/estudio_keller_despues_de_baa.pdf).
 
@@ -28,14 +29,60 @@ Documento de estudio sobre Keller después de BAA: [`docs/estudio_keller_despues
 src/qbaa/
   config.py       parámetros explícitos
   data.py         Adj Close local + fundamentales FactSet point-in-time
+  ft_data.py      lector de solo lectura del caché FT y retorno total
   universe.py     beta rolling y clasificación causal
-  momentum.py     ret12, SMA12 de Keller y 13612W
+  momentum.py     ret12, SMA12, 13612W y 13612U
   piotroski.py    F-Score de 9 puntos con rezago de publicación
   optimize.py     Sortino y semivarianza de la serie de cartera
   backtest.py     días hábiles, deriva de pesos, costos en bps
+  schedule.py     frecuencias 2W/1M/2M/3M/6M alineadas a días hábiles
+  sleeves.py      mangas cash, bonos tácticos, low-beta y sector rotation
+  tactical.py     laboratorio con régimen y rebalanceo desacoplados
+  experiments.py  rejilla, IS/OOS y timing luck
   metrics.py      CAGR, Sharpe, Sortino, drawdown, beta, alpha
-  strategy.py     orquestación semestral
+  strategy.py     orquestación semestral original
 ```
+
+## Datos FT de solo lectura
+
+El autor puede apuntar al caché local de FT sin copiar archivos al repo:
+
+```bash
+# Windows
+set FT_DATA_DIR=C:\Users\Usuario\Documents\Git\FT\data
+# Linux / macOS
+export FT_DATA_DIR=/ruta/a/FT/data
+```
+
+También se puede pasar `QBAAConfig(ft_data_dir=...)`. El lector:
+
+- abre solo `df_1d.parquet`, `dividends.parquet` y `splits.parquet`;
+- normaliza timestamps mixtos a fecha de sesión `America/New_York`;
+- trata `close` como precio ajustado por split, **no** por dividendo;
+- reconstruye retorno total reinvirtiendo `Dividend_Amount` en la fecha ex;
+- si `FT_DATA_DIR` no existe, cae a `Data/prices.csv` para que tests y notebooks sigan offline.
+
+## Laboratorio táctico
+
+`run_tactical` y `run_experiment_grid` permiten variar, sin spaghetti:
+
+- `regime_freq` y `rebalance_freq`: `2W`, `1M`, `2M`, `3M`, `6M`
+- señal canario: `13612W`, `13612U`, `sma12`, `ret12`
+- transición: `binary` o `stepped` (100% / 50% / 0%)
+- manga defensiva: `cash`, `tactical_bonds`, `low_beta_equities`, `sector_rotation`
+- fricción: `cost_bps`, `slippage_bps`, `tax_rate`
+- diagnóstico: `in_sample_end` y `timing_luck_sensitivity`
+
+```python
+from qbaa import QBAAConfig, run_experiment_grid
+
+grid = run_experiment_grid({
+    "regime_freq": ["1M", "6M"],
+    "transition_mode": ["binary", "stepped"],
+    "defensive_sleeve": ["cash", "low_beta_equities"],
+})
+```
+
 
 ## Supuestos principales
 
@@ -74,6 +121,7 @@ jupyter nbconvert --execute --inplace notebooks/01_datos_y_universo.ipynb
 jupyter nbconvert --execute --inplace notebooks/02_senal_canario_y_momentum.ipynb
 jupyter nbconvert --execute --inplace notebooks/03_seleccion_fundamental_piotroski.ipynb
 jupyter nbconvert --execute --inplace notebooks/04_optimizacion_y_backtest_limpio.ipynb
+jupyter nbconvert --execute --inplace notebooks/05_laboratorio_tactico_y_datos_ft.ipynb
 ```
 
 Correr el backtest limpio:

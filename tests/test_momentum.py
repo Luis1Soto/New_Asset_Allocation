@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from qbaa.momentum import decide_regime, momentum_13612w, ret12_momentum, sma12_momentum
+from qbaa.momentum import decide_regime, momentum_13612u, momentum_13612w, ret12_momentum, sma12_momentum
 
 
 def test_13612w_matches_keller_formula():

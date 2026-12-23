@@ -23,6 +23,8 @@ class QBAAConfig:
     prices_csv: Path | None = None
     supplement_csv: Path | None = None
     financials_dir: Path | None = None
+    ft_data_dir: Path | str | None = None
+    total_return: bool = True
 
     start_date: str = "2005-09-01"
     end_date: str | None = "2024-10-25"
@@ -56,6 +58,33 @@ class QBAAConfig:
     trading_days: int = 252
     market_ticker: str = "SPY"
     benchmark_ticker: str = "SPY"
+
+    # Laboratorio táctico. Los defaults conservan el backtest semestral original.
+    regime_freq: str = "6M"
+    rebalance_freq: str = "6M"
+    canary_signal: str = "ret12"
+    transition_mode: str = "binary"
+    defensive_sleeve: str = "low_beta_equities"
+    sleeve_top_n: int = 3
+    require_positive_abs_momentum: bool = True
+    bond_universe: tuple[str, ...] = ("IEF", "TIP", "BIL")
+    sector_universe: tuple[str, ...] = (
+        "GLD",
+        "DBC",
+        "XLE",
+        "UUP",
+        "XLP",
+        "XLU",
+        "XLV",
+        "SHY",
+    )
+    cash_proxy: str = "BIL"
+    cash_rf_annual: float = 0.0
+    slippage_bps: float = 0.0
+    tax_rate: float = 0.0
+    in_sample_end: str | None = "2018-12-31"
+    timing_luck_offsets: tuple[int, ...] = (0, 3, 5, 10)
+    schedule_offset_days: int = 0
 
     def resolved_prices_csv(self) -> Path:
         return self.prices_csv or (self.root / "Data" / "prices.csv")

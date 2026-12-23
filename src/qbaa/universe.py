@@ -70,16 +70,26 @@ def eligible_on_date(
     min_history: int,
 ) -> list[str]:
     """Nombres con precio conocido en ``date`` y suficiente historia previa."""
-    eligible = []
-    hist = prices.loc[:date, [t for t in investable if t in prices.columns]]
+    cols = [t for t in investable if t in prices.columns]
+    hist = prices.loc[:date, cols]
     if hist.empty:
-        return eligible
-    for ticker in hist.columns:
-        series = hist[ticker].dropna()
-        if series.empty:
+        return []
+    counts = hist.notna().sum()
+    # Última fecha con precio: ffill del índice, sin mirar el futuro.
+    idx_frame = pd.DataFrame(
+        {ticker: hist.index.where(hist[ticker].notna()) for ticker in cols},
+        index=hist.index,
+    ).ffill()
+    last_valid = idx_frame.iloc[-1]
+    eligible = []
+    for ticker in cols:
+        if int(counts.get(ticker, 0)) < min_history:
             continue
-        if series.index.max() < date and (date - series.index.max()).days > 7:
+        last = last_valid.get(ticker)
+        if last is None or pd.isna(last):
             continue
-        if len(series) >= min_history:
-            eligible.append(ticker)
+        last = pd.Timestamp(last)
+        if last < date and (date - last).days > 7:
+            continue
+        eligible.append(ticker)
     return eligible
