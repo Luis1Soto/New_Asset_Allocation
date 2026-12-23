@@ -1,0 +1,10 @@
+pandas>=2.2
+numpy>=1.26
+scipy>=1.13
+matplotlib>=3.9
+openpyxl>=3.1
+pyarrow>=14.0
+pytest>=8.0
+jupyter>=1.0
+nbconvert>=7.0
+ipykernel>=6.0
