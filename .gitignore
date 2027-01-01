@@ -75,6 +75,11 @@ docs/_build/
 .pybuilder/
 target/
 
+# Fixture FT generado en la notebook 06; no es dato de producción.
+tests/fixtures/ft_demo/
+exports/qbaa_paquete_demo/
+exports/qbaa_paquete/
+
 # Jupyter Notebook
 .ipynb_checkpoints
 
