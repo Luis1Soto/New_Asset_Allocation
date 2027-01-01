@@ -47,26 +47,57 @@ def latest_two_reports(
     panel: FundamentalPanel,
     ticker: str,
     decision_date: pd.Timestamp,
+    max_report_age_days: int | None = 450,
 ) -> tuple[pd.Series | None, pd.Series | None, pd.Timestamp | None, pd.Timestamp | None]:
-    """Últimos dos periodos cuya fecha de disponibilidad es <= decision_date."""
+    """Últimos dos periodos cuya fecha de disponibilidad es <= decision_date.
+
+    Si ``max_report_age_days`` no es ``None``, se descarta el ticker cuando el
+    ``period_end`` más reciente ya disponible es más viejo que ese tope.
+    Un reporte rancio no debe seguir puntuando años después.
+    """
     long = panel.long
     avail = long[(long["ticker"] == ticker) & (long["available_date"] <= decision_date)]
     if avail.empty:
         return None, None, None, None
-    periods = sorted(avail["period_end"].unique())
+    periods = sorted(pd.Timestamp(p) for p in avail["period_end"].unique())
     current_end = pd.Timestamp(periods[-1])
-    prior_end = pd.Timestamp(periods[-2]) if len(periods) >= 2 else None
+    if max_report_age_days is not None:
+        age = (pd.Timestamp(decision_date) - current_end).days
+        if age > int(max_report_age_days):
+            return None, None, None, None
+    comparison = getattr(panel, "comparison", "previous")
+    prior_end = _periodo_previo(periods, current_end, comparison)
 
     def snapshot(period_end: pd.Timestamp) -> pd.Series:
-        rows = avail[avail["period_end"] == period_end]
+        rows = avail[avail["period_end"] == period_end].sort_values("available_date")
+        # Restatements: entre filas ya publicadas, gana la available_date más reciente.
+        rows = rows.drop_duplicates(subset=["ratio"], keep="last")
         series = rows.set_index("ratio")["value"]
         series.name = period_end
         return series
 
     current = snapshot(current_end)
     prior = snapshot(prior_end) if prior_end is not None else None
-    available_date = pd.Timestamp(avail.loc[avail["period_end"] == current_end, "available_date"].iloc[0])
+    current_rows = avail[avail["period_end"] == current_end]
+    available_date = pd.Timestamp(current_rows["available_date"].max())
     return current, prior, current_end, available_date
+
+
+def _periodo_previo(
+    periods: list[pd.Timestamp],
+    current_end: pd.Timestamp,
+    comparison: str,
+) -> pd.Timestamp | None:
+    anteriores = [p for p in periods if p < current_end]
+    if not anteriores:
+        return None
+    if str(comparison).strip().lower() != "yoy":
+        return anteriores[-1]
+    objetivo = current_end - pd.DateOffset(years=1)
+    candidatos = [p for p in anteriores if abs((p - objetivo).days) <= 45]
+    if not candidatos:
+        return None
+    return min(candidatos, key=lambda p: abs((p - objetivo).days))
 
 
 def _get(snapshot: pd.Series | None, *names: str) -> float | None:
@@ -126,8 +157,11 @@ def score_ticker(
     ticker: str,
     decision_date: pd.Timestamp,
     min_criteria: int = 6,
+    max_report_age_days: int | None = 450,
 ) -> PiotroskiResult | None:
-    current, prior, period_end, available_date = latest_two_reports(panel, ticker, decision_date)
+    current, prior, period_end, available_date = latest_two_reports(
+        panel, ticker, decision_date, max_report_age_days=max_report_age_days
+    )
     if current is None or prior is None:
         return None
     score, flags, n_available = score_snapshot(current, prior)
@@ -152,11 +186,18 @@ def rank_piotroski(
     decision_date: pd.Timestamp,
     top_n: int,
     min_criteria: int = 6,
+    max_report_age_days: int | None = 450,
 ) -> pd.DataFrame:
     """Orden determinista: F-Score desc, ROA desc, ticker asc."""
     rows = []
     for ticker in tickers:
-        result = score_ticker(panel, ticker, decision_date, min_criteria=min_criteria)
+        result = score_ticker(
+            panel,
+            ticker,
+            decision_date,
+            min_criteria=min_criteria,
+            max_report_age_days=max_report_age_days,
+        )
         if result is None:
             continue
         rows.append(

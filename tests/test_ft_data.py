@@ -96,15 +96,27 @@ def test_load_ft_price_series_uses_dividends(tmp_path: Path):
     assert np.isclose(float(tr.iloc[-1]), 102.01)
 
 
-def test_missing_ft_dir_falls_back_to_local_repo(monkeypatch):
+def test_missing_ft_dir_fails_on_production_path(monkeypatch):
+    from qbaa.data import DatosFTIncompletos
+
     monkeypatch.delenv("FT_DATA_DIR", raising=False)
     assert resolve_ft_data_dir(None) is None
     assert ft_data_available(None) is False
-    data = load_market_data(QBAAConfig(ft_data_dir="/path/that/does/not/exist"))
-    assert data.diagnostics["ft_used"] is False
-    assert data.diagnostics["price_source"] == "local_adj_close"
+    try:
+        load_market_data(QBAAConfig(ft_data_dir="/path/that/does/not/exist"))
+    except DatosFTIncompletos as exc:
+        assert "FT_DATA_DIR" in str(exc)
+        assert "legacy_csv" in str(exc)
+    else:
+        raise AssertionError("el camino principal no debe caer a los CSV")
+
+
+def test_legacy_csv_path_is_explicit(monkeypatch):
+    monkeypatch.delenv("FT_DATA_DIR", raising=False)
+    data = load_market_data(QBAAConfig(fuente_datos="legacy_csv", start_date="2018-01-02", end_date="2018-03-01"))
+    assert data.diagnostics["price_source"] == "legacy_csv"
+    assert data.diagnostics["fundamentals_provider"] == "FactSetSnapshotProvider"
     assert "AAPL" in data.prices.columns
-    assert data.market.name == "SPY"
 
 
 def test_ft_overlay_is_read_only(tmp_path: Path):

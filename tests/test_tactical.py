@@ -130,9 +130,11 @@ def test_is_oos_split_returns_side_by_side():
     assert np.isfinite(table.loc["CAGR", "OOS"])
 
 
-def test_experiment_grid_and_timing_luck_on_real_data():
-    # Rejilla mínima sobre datos locales: debe correr offline y devolver columnas pedidas.
+def test_experiment_grid_and_timing_luck_on_ft_fixtures(ft_fixture_dir):
+    # Rejilla mínima sobre fixture FT sintético: el camino de producción, offline.
     cfg = QBAAConfig(
+        ft_data_dir=ft_fixture_dir,
+        fuente_datos="ft",
         start_date="2018-01-02",
         end_date="2019-12-31",
         warmup_months=12,
@@ -140,6 +142,8 @@ def test_experiment_grid_and_timing_luck_on_real_data():
         rebalance_freq="6M",
         in_sample_end="2019-06-30",
         cost_bps=10.0,
+        beta_min_obs=60,
+        beta_window=80,
     )
     grid = run_experiment_grid(
         {

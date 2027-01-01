@@ -61,6 +61,29 @@ def test_zero_lag_would_use_period_end_immediately():
     assert period_end == pd.Timestamp("2020-03-31")
 
 
+def test_stale_reports_are_discarded():
+    panel = make_fundamental_panel(90)
+    # El último periodo del fixture es 2020-06-30. A 450 días sigue vivo;
+    # a más de 450 días se descarta y no hay score usable.
+    current, prior, period_end, _ = latest_two_reports(
+        panel, "AAA", pd.Timestamp("2021-09-01"), max_report_age_days=450
+    )
+    assert period_end == pd.Timestamp("2020-06-30")
+    assert current is not None and prior is not None
+
+    current, prior, period_end, available = latest_two_reports(
+        panel, "AAA", pd.Timestamp("2022-01-15"), max_report_age_days=450
+    )
+    assert current is None and prior is None
+    assert period_end is None and available is None
+
+    # Sin tope se conserva el comportamiento anterior: el reporte viejo sigue.
+    _, _, period_end_open, _ = latest_two_reports(
+        panel, "AAA", pd.Timestamp("2022-01-15"), max_report_age_days=None
+    )
+    assert period_end_open == pd.Timestamp("2020-06-30")
+
+
 def test_parse_factset_period_month_end():
     assert parse_factset_period("JUN '24") == pd.Timestamp("2024-06-30")
     assert parse_factset_period("FEB '20") == pd.Timestamp("2020-02-29")

@@ -22,6 +22,8 @@ def test_no_bfill_leaves_leading_nans():
 
 
 def test_transaction_costs_reduce_capital_with_turnover():
+    # La asignación inicial compra el 100%: one-way legado y two-way coinciden
+    # en turnover 1. El cambio de convención se cubre en test_convencion.py.
     idx = pd.bdate_range("2020-01-01", periods=3)
     prices = pd.DataFrame({"A": [10.0, 10.0, 10.0], "B": [20.0, 20.0, 20.0]}, index=idx)
     shares, capital, turn, cost = apply_rebalance(
@@ -74,6 +76,9 @@ def test_backtest_uses_trading_days_and_applies_costs():
             },
         ]
     )
+    # Convención nueva: ejecución al cierre siguiente y costos two-way.
+    # El largo de la curva sigue anclado a la primera fecha de decisión porque
+    # ese día la cartera espera en caja hasta el cierre siguiente.
     cfg_cost = QBAAConfig(cost_bps=50.0, initial_capital=100_000, min_weight=0.05, estimation_window=30)
     cfg_free = QBAAConfig(cost_bps=0.0, initial_capital=100_000, min_weight=0.05, estimation_window=30)
     costly = run_backtest(decisions, prices, benchmark, cfg_cost)

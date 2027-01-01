@@ -52,6 +52,9 @@ class FundamentalPanel:
     long: pd.DataFrame
     tickers: list[str]
     coverage: pd.DataFrame
+    # "previous": periodo inmediatamente anterior (snapshot FactSet).
+    # "yoy": mismo trimestre del año anterior, preferido con flujos TTM de EDGAR.
+    comparison: str = "previous"
 
 
 @dataclass
@@ -181,82 +184,192 @@ def _read_supplement(path: Path) -> pd.DataFrame:
     return extra.sort_index()
 
 
+def elegir_fuente_por_ticker(
+    local: pd.DataFrame,
+    ft_panel: pd.DataFrame | None,
+) -> dict[str, str]:
+    """Elige FT o local por ticker. Nunca mezcla las dos fuentes fecha a fecha."""
+    fuentes: dict[str, str] = {}
+    tickers = set(local.columns)
+    if ft_panel is not None and not ft_panel.empty:
+        tickers.update(ft_panel.columns)
+    for ticker in sorted(tickers):
+        ft_ok = (
+            ft_panel is not None
+            and ticker in ft_panel.columns
+            and bool(ft_panel[ticker].notna().any())
+        )
+        if ft_ok:
+            fuentes[ticker] = "ft"
+        elif ticker in local.columns:
+            fuentes[ticker] = "local"
+    return fuentes
+
+
+def panel_fuente_unica(
+    local: pd.DataFrame,
+    ft_panel: pd.DataFrame | None,
+    fuentes: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """Construye el panel con una sola fuente por ticker.
+
+    Si el ticker está en FT, se usa solo la serie FT (reindexada al calendario
+    local; los huecos quedan NaN). No se rellena con el CSV local.
+    """
+    fuentes = fuentes or elegir_fuente_por_ticker(local, ft_panel)
+    columnas = {}
+    index = local.index
+    if ft_panel is not None and not ft_panel.empty:
+        index = index.union(ft_panel.index)
+    index = pd.DatetimeIndex(index).sort_values().unique()
+    for ticker, fuente in fuentes.items():
+        if fuente == "ft" and ft_panel is not None and ticker in ft_panel.columns:
+            columnas[ticker] = ft_panel[ticker].reindex(index)
+        elif ticker in local.columns:
+            columnas[ticker] = local[ticker].reindex(index)
+    if not columnas:
+        return pd.DataFrame(index=index)
+    panel = pd.DataFrame(columnas, index=index).sort_index()
+    panel = panel.loc[~panel.index.duplicated(keep="last")]
+    return panel
+
+
 def _overlay_prices(base: pd.DataFrame, extra: pd.DataFrame, skip: set[str] | None = None) -> tuple[pd.DataFrame, list[str], list[str]]:
-    prices = base.copy()
-    added, completed = [], []
+    """Compatibilidad: ahora delega en fuente única por ticker.
+
+    El comportamiento anterior mezclaba FT y local con ``combine_first``.
+    Eso queda prohibido: cada ticker sale entero de FT o entero del CSV.
+    """
     skip = skip or set()
-    if extra.empty:
-        return prices, added, completed
-    union = prices.index.union(extra.index).sort_values()
-    prices = prices.reindex(union)
-    extra = extra.reindex(union)
-    for col in extra.columns:
-        if col in skip:
-            continue
-        if col not in prices.columns:
-            prices[col] = extra[col]
-            added.append(col)
-        else:
-            # FT pisa donde tiene dato; el resto conserva la fuente local.
-            prices[col] = extra[col].combine_first(prices[col])
-            completed.append(col)
-    return prices, added, completed
+    extra_use = extra.drop(columns=[c for c in extra.columns if c in skip], errors="ignore")
+    fuentes = elegir_fuente_por_ticker(base, extra_use)
+    panel = panel_fuente_unica(base, extra_use, fuentes)
+    added = [c for c in panel.columns if c not in base.columns]
+    replaced = [c for c, src in fuentes.items() if src == "ft" and c in base.columns]
+    return panel, added, replaced
+
+
+class DatosFTIncompletos(RuntimeError):
+    """El camino de producción no encontró precios FT para todos los tickers."""
 
 
 def load_price_panel(config: QBAAConfig) -> tuple[pd.DataFrame, pd.Series, pd.Series | None, dict]:
-    """Construye el panel de retorno total y las series de mercado y caja.
+    """Panel de retorno total.
 
-    Si ``ft_data_dir`` o ``FT_DATA_DIR`` apunta a un caché FT legible, se lee
-    en solo lectura y se reconstruye total return. Si no, se usa
-    ``Data/prices.csv`` más el suplemento local.
+    Producción (``fuente_datos='ft'``): solo parquet FT, una fuente por ticker.
+    Si falta el directorio o un ``df_1d.parquet``, falla y lista los tickers.
+    ``legacy_csv`` queda reservado a la reproducción histórica explícita.
     """
+    fuente = str(getattr(config, "fuente_datos", "ft")).strip().lower()
+    if fuente == "legacy_csv":
+        return _load_price_panel_legacy_csv(config)
+    if fuente != "ft":
+        raise ValueError(f"fuente_datos desconocida: {config.fuente_datos}")
+    return _load_price_panel_ft(config)
+
+
+def _load_price_panel_ft(config: QBAAConfig) -> tuple[pd.DataFrame, pd.Series, pd.Series | None, dict]:
+    ft_root = resolve_ft_data_dir(config.ft_data_dir)
+    if ft_root is None or not ft_data_available(ft_root):
+        raise DatosFTIncompletos(
+            "El camino principal exige FT_DATA_DIR con parquet por ticker. "
+            "No hay fallback silencioso a Data/prices.csv. "
+            "Para la reproducción histórica use QBAAConfig(fuente_datos='legacy_csv')."
+        )
+    ft_panel = load_ft_panel(None, ft_root, total_return=config.total_return)
+    if ft_panel.empty:
+        raise DatosFTIncompletos(f"No hay df_1d.parquet legible en {ft_root}")
+    ft_panel = ft_panel.copy()
+    ft_panel.columns = [str(c) for c in ft_panel.columns]
+    dividend_warnings = list(ft_panel.attrs.get("dividend_warnings", []))
+    prices = ft_panel.sort_index()
+    prices = prices.loc[~prices.index.duplicated(keep="last")].dropna(how="all")
+    market_name = config.market_ticker
+    if market_name not in prices.columns:
+        raise DatosFTIncompletos(f"Falta df_1d.parquet para el mercado {market_name} en {ft_root}")
+    market = prices[market_name].rename(market_name)
+    cash = None
+    if config.cash_proxy in prices.columns:
+        cash = prices[config.cash_proxy].rename(config.cash_proxy)
+    fuentes = {str(c): "ft" for c in prices.columns}
+    diagnostics = {
+        "primary_tickers": sorted(prices.columns.tolist()),
+        "supplement_added": [],
+        "supplement_completed": [],
+        "n_price_tickers": int(prices.shape[1]),
+        "price_start": str(prices.index.min().date()) if len(prices) else None,
+        "price_end": str(prices.index.max().date()) if len(prices) else None,
+        "n_trading_days": int(len(prices)),
+        "weekend_rows": int((prices.index.day_of_week >= 5).sum()) if len(prices) else 0,
+        "market_source": str(market.name),
+        "cash_available": cash is not None,
+        "ft_data_dir": str(ft_root),
+        "ft_used": True,
+        "ft_tickers": sorted(prices.columns.tolist()),
+        "price_source": "ft_total_return",
+        "price_source_by_ticker": fuentes,
+        "price_convention": "single_source_per_ticker",
+        "ft_dividend_warnings": dividend_warnings,
+        "total_return": bool(config.total_return),
+        "fuente_datos": "ft",
+    }
+    return prices, market, cash, diagnostics
+
+
+def _load_price_panel_legacy_csv(config: QBAAConfig) -> tuple[pd.DataFrame, pd.Series, pd.Series | None, dict]:
+    """Reproducción histórica con los CSV del repositorio. No es producción."""
     primary = _read_primary_prices(config.resolved_prices_csv())
     supplement = _read_supplement(config.resolved_supplement_csv())
 
-    prices = primary.copy()
+    # Panel local: CSV primario y, solo para tickers ausentes, el suplemento.
+    # Un ticker presente en prices.csv no se completa fecha a fecha con el suplemento.
+    local = primary.copy()
     added = []
     replaced = []
     if not supplement.empty:
         for col in supplement.columns:
             if col in {config.market_ticker, config.benchmark_ticker, "BIL", "IEF", "TIP", "^GSPC"}:
                 continue
-            if col not in prices.columns:
-                prices[col] = supplement[col]
+            if col not in local.columns:
+                local[col] = supplement[col].reindex(local.index)
                 added.append(col)
-            else:
-                # Completa solo fechas faltantes; no pisa Adj Close ya presente.
-                prices[col] = prices[col].combine_first(supplement[col])
-                replaced.append(col)
 
-    ft_root = resolve_ft_data_dir(config.ft_data_dir)
+    # Camino legado: solo CSV. No se mezcla con parquet FT.
+    ft_root = None
     ft_used = False
     ft_tickers: list[str] = []
-    if ft_root is not None and ft_data_available(ft_root):
-        ft_panel = load_ft_panel(None, ft_root, total_return=config.total_return)
-        if not ft_panel.empty:
-            prices, ft_added, ft_completed = _overlay_prices(prices, ft_panel)
-            added.extend(ft_added)
-            replaced.extend(ft_completed)
-            ft_used = True
-            ft_tickers = sorted(ft_panel.columns.tolist())
-            for col in ft_panel.columns:
-                if col not in supplement.columns:
-                    supplement[col] = ft_panel[col]
-                else:
-                    supplement[col] = ft_panel[col].combine_first(supplement[col])
-
+    ft_panel = pd.DataFrame()
+    dividend_warnings: list[str] = []
+    fuentes = elegir_fuente_por_ticker(local, None)
+    prices = panel_fuente_unica(local, None, fuentes)
+    prices = prices.reindex(local.index)
     prices = prices.sort_index()
     prices = prices.loc[~prices.index.duplicated(keep="last")]
     # Solo días hábiles presentes en la fuente. Nunca bfill.
     prices = prices.dropna(how="all")
+    replaced = [t for t, src in fuentes.items() if src == "ft" and t in local.columns]
 
-    if config.market_ticker in supplement.columns:
-        market = supplement[config.market_ticker].rename(config.market_ticker)
-    elif config.market_ticker in prices.columns:
-        market = prices[config.market_ticker].rename(config.market_ticker)
-    elif config.benchmark_ticker in supplement.columns:
-        market = supplement[config.benchmark_ticker].rename(config.market_ticker)
-    else:
+    def _serie_unica(nombre: str) -> pd.Series | None:
+        fuente = fuentes.get(nombre)
+        if fuente == "ft" and nombre in prices.columns:
+            return prices[nombre].rename(nombre)
+        if nombre in supplement.columns and (fuente in {None, "local"} or nombre not in local.columns):
+            # Mercado y caja viven en el suplemento local cuando no hay FT.
+            if ft_used and nombre in (ft_panel.columns if not ft_panel.empty else []):
+                return ft_panel[nombre].rename(nombre)
+            return supplement[nombre].rename(nombre)
+        if nombre in prices.columns:
+            return prices[nombre].rename(nombre)
+        if nombre in local.columns:
+            return local[nombre].rename(nombre)
+        return None
+
+    market = _serie_unica(config.market_ticker)
+    if market is None:
+        market = _serie_unica(config.benchmark_ticker)
+        if market is not None:
+            market = market.rename(config.market_ticker)
+    if market is None:
         # Proxy causal: igual ponderación del universo con precio, usando solo
         # información contemporánea. Se documenta como limitación.
         market = prices.pct_change(fill_method=None).mean(axis=1).fillna(0.0)
@@ -264,12 +377,9 @@ def load_price_panel(config: QBAAConfig) -> tuple[pd.DataFrame, pd.Series, pd.Se
 
     cash = None
     cash_name = config.cash_proxy if hasattr(config, "cash_proxy") else "BIL"
-    if cash_name in supplement.columns:
-        cash = supplement[cash_name].rename(cash_name)
-    elif cash_name in prices.columns:
-        cash = prices[cash_name].rename(cash_name)
-    elif "BIL" in supplement.columns:
-        cash = supplement["BIL"].rename("BIL")
+    cash = _serie_unica(cash_name)
+    if cash is None:
+        cash = _serie_unica("BIL")
 
     diagnostics = {
         "primary_tickers": sorted(primary.columns.tolist()),
@@ -285,8 +395,13 @@ def load_price_panel(config: QBAAConfig) -> tuple[pd.DataFrame, pd.Series, pd.Se
         "ft_data_dir": str(ft_root) if ft_root is not None else None,
         "ft_used": ft_used,
         "ft_tickers": ft_tickers,
-        "price_source": "ft_total_return" if ft_used else "local_adj_close",
+        "price_source": "legacy_csv",
+        "price_source_by_ticker": fuentes,
+        "price_convention": "single_source_per_ticker",
+        "ft_dividend_warnings": dividend_warnings,
         "total_return": bool(config.total_return),
+        "fuente_datos": "legacy_csv",
+        "legacy_note": "Reproducción histórica con Data/prices.csv y el suplemento. No es el camino de producción.",
     }
     return prices, market, cash, diagnostics
 
@@ -312,33 +427,62 @@ def align_calendar(
 def load_market_data(config: QBAAConfig | None = None) -> MarketData:
     config = config or QBAAConfig()
     prices, market, cash, price_diag = load_price_panel(config)
-    fundamentals = load_fundamentals(
-        config.resolved_financials_dir(), config.publication_lag_days
-    )
+    fuente = str(getattr(config, "fuente_datos", "ft")).strip().lower()
+    if fuente == "legacy_csv":
+        from qbaa.proveedor import FactSetSnapshotProvider
+
+        provider = FactSetSnapshotProvider(
+            config.resolved_financials_dir(), config.publication_lag_days
+        )
+    else:
+        from qbaa.edgar import listar_tickers_ft
+        from qbaa.proveedor import FTEdgarProvider
+
+        ft_root = resolve_ft_data_dir(config.ft_data_dir)
+        if ft_root is None or not listar_tickers_ft(ft_root):
+            raise DatosFTIncompletos(
+                "El camino principal exige fundamentals_edgar.parquet en FT_DATA_DIR. "
+                "El snapshot FactSet solo se usa con fuente_datos='legacy_csv'."
+            )
+        provider = FTEdgarProvider(ft_root, yahoo_lag_days=getattr(config, "yahoo_lag_days", None))
+    fundamentals = provider.panel()
+    fundamentals_provider = getattr(provider, "nombre", type(provider).__name__)
     prices, market, cash = align_calendar(
         prices, market, cash, config.start_date, config.end_date
     )
 
     priced = set(prices.columns)
     funded = set(fundamentals.tickers)
-    investable = sorted(priced & funded)
     missing_prices = sorted(funded - priced)
+    if fuente != "legacy_csv" and missing_prices:
+        raise DatosFTIncompletos(
+            "Faltan precios FT (df_1d.parquet) para tickers con fundamentales: "
+            + ", ".join(missing_prices)
+        )
+    investable = sorted(priced & funded)
     missing_fundamentals = sorted(priced - funded)
 
-    supplement = _read_supplement(config.resolved_supplement_csv())
-    aux_cols = {}
-    for col in list(dict.fromkeys(list(supplement.columns) + list(prices.columns))):
-        if col in supplement.columns:
-            aux_cols[col] = supplement[col].reindex(prices.index)
-        elif col in prices.columns:
-            aux_cols[col] = prices[col].reindex(prices.index)
-    ft_root = resolve_ft_data_dir(config.ft_data_dir)
-    if ft_root is not None and ft_data_available(ft_root):
-        ft_panel = load_ft_panel(None, ft_root, total_return=config.total_return)
-        for col in ft_panel.columns:
-            ft_series = ft_panel[col].reindex(prices.index)
-            aux_cols[col] = ft_series.combine_first(aux_cols[col]) if col in aux_cols else ft_series
-    aux = pd.DataFrame(aux_cols, index=prices.index)
+    if fuente == "legacy_csv":
+        supplement = _read_supplement(config.resolved_supplement_csv())
+        local_aux = supplement.copy() if not supplement.empty else pd.DataFrame(index=prices.index)
+        faltan_aux = [col for col in prices.columns if col not in local_aux.columns]
+        if faltan_aux:
+            local_aux = pd.concat([local_aux.copy(), prices[faltan_aux].copy()], axis=1)
+        aux = local_aux.reindex(prices.index)
+    else:
+        # En producción el panel FT ya es la única fuente, incluidos SPY y mangas.
+        aux = prices.copy()
+        requeridos = [
+            config.market_ticker,
+            config.cash_proxy,
+            *config.bond_universe,
+            *config.sector_universe,
+        ]
+        faltan_mangas = sorted({t for t in requeridos if t not in prices.columns})
+        if faltan_mangas:
+            raise DatosFTIncompletos(
+                "Faltan df_1d.parquet para mercado o mangas: " + ", ".join(faltan_mangas)
+            )
 
     diagnostics = {
         **price_diag,
@@ -347,6 +491,8 @@ def load_market_data(config: QBAAConfig | None = None) -> MarketData:
         "fundamentals_without_adj_close": missing_prices,
         "prices_without_fundamentals": missing_fundamentals,
         "publication_lag_days": config.publication_lag_days,
+        "fundamentals_provider": fundamentals_provider,
+        "fundamentals_comparison": getattr(fundamentals, "comparison", "previous"),
         "aux_tickers": sorted(aux.columns.tolist()),
         "survivorship_note": (
             "El universo FactSet es estático y corresponde a nombres que "
