@@ -9,8 +9,19 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
+TESTS = ROOT / "tests"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+if str(TESTS) not in sys.path:
+    sys.path.insert(0, str(TESTS))
+
+
+@pytest.fixture(scope="session")
+def ft_fixture_dir(tmp_path_factory) -> Path:
+    from fixtures.construir_ft import construir_ft
+
+    root = tmp_path_factory.mktemp("ft_data")
+    return construir_ft(root)
 
 
 @pytest.fixture

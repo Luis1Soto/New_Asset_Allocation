@@ -11,6 +11,7 @@ reinvirtiendo ``Dividend_Amount`` en la fecha ex-dividendo.
 from __future__ import annotations
 
 import os
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -76,10 +77,21 @@ def _read_parquet_readonly(path: Path) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
+def _carpeta_ft(ticker: str, ft_data_dir: str | Path) -> Path:
+    from qbaa.tickers import alias_de_carpeta
+
+    root = Path(ft_data_dir)
+    for nombre in alias_de_carpeta(ticker):
+        folder = root / nombre
+        if folder.is_dir():
+            return folder
+    return root / ticker.upper()
+
+
 def load_ft_ohlcv(ticker: str, ft_data_dir: str | Path) -> pd.DataFrame:
     """Lee ``df_1d.parquet`` y devuelve OHLCV diario limpio."""
-    root = Path(ft_data_dir)
-    path = root / ticker.upper() / "df_1d.parquet"
+    folder = _carpeta_ft(ticker, ft_data_dir)
+    path = folder / "df_1d.parquet"
     if not path.exists():
         raise FileNotFoundError(f"No existe {path}")
     raw = _read_parquet_readonly(path)
@@ -99,11 +111,23 @@ def load_ft_ohlcv(ticker: str, ft_data_dir: str | Path) -> pd.DataFrame:
 
 
 def load_ft_dividends(ticker: str, ft_data_dir: str | Path) -> pd.Series:
-    path = Path(ft_data_dir) / ticker.upper() / "dividends.parquet"
+    path = _carpeta_ft(ticker, ft_data_dir) / "dividends.parquet"
     if not path.exists():
+        warnings.warn(
+            f"FT no tiene dividends.parquet para {ticker.upper()}; "
+            "el retorno total se reconstruye sin dividendos. No se asume en silencio que el activo no paga.",
+            UserWarning,
+            stacklevel=2,
+        )
         return pd.Series(dtype=float, name="Dividend_Amount")
     raw = _read_parquet_readonly(path)
     if raw.empty or "Date" not in raw.columns or "Dividend_Amount" not in raw.columns:
+        warnings.warn(
+            f"FT dividends.parquet de {ticker.upper()} está vacío o incompleto; "
+            "no se imputan dividendos.",
+            UserWarning,
+            stacklevel=2,
+        )
         return pd.Series(dtype=float, name="Dividend_Amount")
     dates = normalize_ft_timestamps(raw["Date"])
     amounts = pd.to_numeric(raw["Dividend_Amount"], errors="coerce").fillna(0.0)
@@ -186,13 +210,17 @@ def load_ft_panel(
         return pd.DataFrame()
     wanted = [t.upper() for t in (tickers or list_ft_tickers(root))]
     series = {}
+    missing_div = []
     for ticker in wanted:
         folder = root / ticker
         if not (folder / "df_1d.parquet").exists():
             continue
+        if total_return and not (folder / "dividends.parquet").exists():
+            missing_div.append(ticker)
         series[ticker] = load_ft_price_series(ticker, root, total_return=total_return)
     if not series:
         return pd.DataFrame()
     panel = pd.DataFrame(series).sort_index()
     panel = panel.loc[~panel.index.duplicated(keep="last")]
+    panel.attrs["dividend_warnings"] = missing_div
     return panel

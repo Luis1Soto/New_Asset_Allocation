@@ -29,7 +29,17 @@ def cash_ticker_or_synthetic(prices: pd.DataFrame, config: QBAAConfig) -> str:
     return config.cash_ticker
 
 
+def _fallback_defensivo(prices: pd.DataFrame, date: pd.Timestamp, config: QBAAConfig) -> list[str]:
+    """Fallback cuando no hay candidatos. El default conserva BIL si existe."""
+    modo = str(getattr(config, "fallback_defensivo", "legacy")).strip().lower()
+    if bool(getattr(config, "cash_explicito", False)) or modo == "cash":
+        return [getattr(config, "cash_ticker", "CASH")]
+    return select_cash_sleeve(prices, date, config)
+
+
 def select_cash_sleeve(prices: pd.DataFrame, date: pd.Timestamp, config: QBAAConfig) -> list[str]:
+    if bool(getattr(config, "cash_explicito", False)):
+        return [getattr(config, "cash_ticker", "CASH")]
     ticker = cash_ticker_or_synthetic(prices, config)
     if ticker in prices.columns and not prices[ticker].loc[:date].dropna().empty:
         return [ticker]
@@ -44,10 +54,10 @@ def _rank_top_n(
     require_positive: bool,
 ) -> list[str]:
     if not candidates:
-        return select_cash_sleeve(prices, date, config)
+        return _fallback_defensivo(prices, date, config)
     scores = score_universe(prices, candidates, date, config.canary_signal).dropna()
     if scores.empty:
-        return select_cash_sleeve(prices, date, config)
+        return _fallback_defensivo(prices, date, config)
     ranked = scores.sort_values(ascending=False)
     picked = []
     for ticker, value in ranked.items():
@@ -57,7 +67,7 @@ def _rank_top_n(
         if len(picked) >= config.sleeve_top_n:
             break
     if not picked:
-        return select_cash_sleeve(prices, date, config)
+        return _fallback_defensivo(prices, date, config)
     return picked
 
 
@@ -97,11 +107,20 @@ def select_defensive_sleeve(
     key = str(mode).strip().lower()
     if key == "cash":
         return select_cash_sleeve(prices, date, config)
+    if key == "cash_etf":
+        live = _available(prices, getattr(config, "cash_etf_universe", ("BIL", "SHY")), date)
+        return _rank_top_n(
+            prices,
+            live,
+            date,
+            config,
+            require_positive=config.require_positive_abs_momentum,
+        )
     if key == "tactical_bonds":
         return select_tactical_bonds(prices, date, config)
     if key == "low_beta_equities":
         selected = select_low_beta_equities(low_beta_universe)
-        return selected or select_cash_sleeve(prices, date, config)
+        return selected or _fallback_defensivo(prices, date, config)
     if key == "sector_rotation":
         return select_sector_rotation(prices, date, config)
     raise ValueError(f"Manga defensiva desconocida: {mode}")

@@ -17,7 +17,10 @@ from qbaa.backtest import (
 )
 from qbaa.config import QBAAConfig
 from qbaa.data import MarketData, load_market_data
+from qbaa.estrategia import crear_qbaa
 from qbaa.metrics import summarize
+from qbaa.proveedor import PanelEnMemoria
+from qbaa.strategy import panel_para_estrategia, universo_desde_datos
 from qbaa.momentum import decide_exposure, month_end_panel, score_universe
 from qbaa.optimize import semivariance_weights, sortino_weights
 from qbaa.piotroski import rank_piotroski, select_top_tickers
@@ -97,22 +100,11 @@ def build_tactical_decisions(
     config: QBAAConfig,
     prices: pd.DataFrame,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    investable = data.diagnostics["investable_tickers"]
-    cache_key = (
-        id(data),
-        config.beta_window,
-        config.beta_min_obs,
-        str(data.prices.index.min()),
-        str(data.prices.index.max()),
-    )
-    cached = getattr(data, "_beta_cache", None)
-    if cached is not None and cached[0] == cache_key:
-        betas = cached[1]
-    else:
-        asset_rets = data.prices[investable].pct_change(fill_method=None)
-        market_rets = data.market.pct_change(fill_method=None)
-        betas = rolling_beta(asset_rets, market_rets, config.beta_window, config.beta_min_obs)
-        data._beta_cache = (cache_key, betas)
+    investable = universo_desde_datos(data, config)
+    cols = [t for t in investable if t in data.prices.columns]
+    asset_rets = data.prices[cols].pct_change(fill_method=None)
+    market_rets = data.market.pct_change(fill_method=None)
+    betas = rolling_beta(asset_rets, market_rets, config.beta_window, config.beta_min_obs)
     month_ends = month_end_panel(prices)
 
     start = pd.Timestamp(config.start_date) + pd.DateOffset(months=config.warmup_months)
@@ -159,6 +151,7 @@ def build_tactical_decisions(
                     date,
                     top_n=config.offensive_top_n,
                     min_criteria=config.min_piotroski_criteria,
+                    max_report_age_days=config.max_report_age_days,
                 )
                 last_offensive = select_top_tickers(ranking, config.offensive_top_n)
                 ranking_cache[cache_id] = last_offensive
@@ -243,15 +236,27 @@ def run_tactical_backtest(
     prices: pd.DataFrame,
     benchmark: pd.Series,
     config: QBAAConfig,
+    weights: pd.DataFrame | None = None,
 ) -> BacktestResult:
-    if decisions.empty:
+    if decisions.empty and (weights is None or weights.empty):
         raise ValueError("No hay decisiones tácticas para backtestear.")
 
     px = prices.ffill()
-    decision_map = {pd.Timestamp(r.Date): r for r in decisions.itertuples(index=False)}
-    start = min(decision_map)
+    if "CASH" not in px.columns:
+        from qbaa.backtest import serie_cash
+
+        px["CASH"] = serie_cash(px.index, config.cash_rf_annual, config.trading_days)
+    if weights is not None and not weights.empty:
+        decision_dates = [pd.Timestamp(d) for d in weights.index]
+        weight_map = {pd.Timestamp(idx): row for idx, row in weights.iterrows()}
+    else:
+        decision_dates = []
+        weight_map = {}
+    decision_map = {pd.Timestamp(r.Date): r for r in decisions.itertuples(index=False)} if not decisions.empty else {}
+    start = min(decision_dates or decision_map)
     calendar = px.index[px.index >= start]
-    friction_bps = float(config.cost_bps) + float(config.slippage_bps)
+    ejecucion = str(getattr(config, "ejecucion", "siguiente_cierre")).strip().lower()
+    convention = str(getattr(config, "cost_convention", "two_way")).strip().lower()
 
     capital = float(config.initial_capital)
     shares: dict[str, float] = {}
@@ -264,6 +269,50 @@ def run_tactical_backtest(
     tax_rows = []
     started = False
     current_year = None
+    pending = None
+    pending_date = None
+
+    def _targets_on(date: pd.Timestamp) -> dict[str, float]:
+        if date in weight_map:
+            row = weight_map[date]
+            return {str(k): float(v) for k, v in row.items() if pd.notna(v) and float(v) > 0}
+        row = decision_map[date]
+        off_w = float(row.offensive_weight)
+        off_weights = _sleeve_weights(list(row.offensive_stocks), px, date, config, offensive=True)
+        def_weights = _sleeve_weights(list(row.defensive_stocks), px, date, config, offensive=False)
+        targets = blend_weights(off_weights, def_weights, off_w)
+        if not targets:
+            cash_name = cash_ticker_or_synthetic(px, config)
+            targets = {cash_name: 1.0} if cash_name in px.columns else {"CASH": 1.0}
+        return targets
+
+    def _execute(date: pd.Timestamp, targets: dict[str, float], decision_date: pd.Timestamp) -> None:
+        nonlocal capital, shares, cost_basis, year_realized, started
+        if started and shares:
+            capital_now = _portfolio_value(shares, px, date)
+            drifted = _drifted_weights(shares, px, date, capital_now)
+        else:
+            capital_now = float(config.initial_capital)
+            drifted = {"CASH": 1.0}
+        realized, cost_basis = _realized_gain_on_rebalance(
+            shares, targets, px, date, capital_now, cost_basis
+        )
+        year_realized += realized
+        shares, capital, turn, cost = apply_rebalance(
+            capital_now,
+            targets,
+            px,
+            date,
+            config.cost_bps,
+            drifted=drifted,
+            slippage_bps=config.slippage_bps,
+            cost_convention=convention,
+        )
+        turnover_rows.append((date, turn))
+        cost_rows.append((date, cost))
+        started = True
+
+    decision_set = set(weight_map) | set(decision_map)
 
     for date in calendar:
         date = pd.Timestamp(date)
@@ -282,34 +331,24 @@ def run_tactical_backtest(
             year_realized = 0.0
             current_year = date.year
 
-        if date in decision_map:
-            row = decision_map[date]
-            if started and shares:
-                capital = _portfolio_value(shares, px, date)
-                drifted = _drifted_weights(shares, px, date, capital)
-            else:
-                capital = float(config.initial_capital)
-                drifted = {}
-            off_w = float(row.offensive_weight)
-            off_weights = _sleeve_weights(list(row.offensive_stocks), px, date, config, offensive=True)
-            def_weights = _sleeve_weights(list(row.defensive_stocks), px, date, config, offensive=False)
-            targets = blend_weights(off_weights, def_weights, off_w)
-            if not targets:
-                cash_name = cash_ticker_or_synthetic(px, config)
-                targets = {cash_name: 1.0} if cash_name in px.columns else {}
-            realized, cost_basis = _realized_gain_on_rebalance(
-                shares, targets, px, date, capital, cost_basis
-            )
-            year_realized += realized
-            shares, capital, turn, cost = apply_rebalance(
-                capital, targets, px, date, friction_bps, drifted=drifted
-            )
-            weight_rows.append({"Date": date, **targets})
-            turnover_rows.append((date, turn))
-            cost_rows.append((date, cost))
-            started = True
+        if pending is not None and ejecucion == "siguiente_cierre":
+            _execute(date, pending, pending_date or date)
+            pending = None
+            pending_date = None
 
+        if date in decision_set:
+            targets = _targets_on(date)
+            weight_rows.append({"Date": date, **targets})
+            if ejecucion == "mismo_cierre":
+                _execute(date, targets, date)
+            else:
+                pending = targets
+                pending_date = date
+
+        if not started and pending is None:
+            continue
         if not started:
+            equity_rows.append((date, capital))
             continue
         value = _portfolio_value(shares, px, date) if shares else capital
         equity_rows.append((date, value))
@@ -353,6 +392,8 @@ def run_tactical_backtest(
         "bfill_used": False,
         "cost_bps": config.cost_bps,
         "slippage_bps": config.slippage_bps,
+        "cost_convention": convention,
+        "ejecucion": ejecucion,
         "tax_rate": config.tax_rate,
         "regime_freq": config.regime_freq,
         "rebalance_freq": config.rebalance_freq,
@@ -396,15 +437,21 @@ def split_is_oos(
 def run_tactical(config: QBAAConfig | None = None, data: MarketData | None = None) -> TacticalRun:
     config = config or QBAAConfig()
     data = data or load_market_data(config)
-    prices = data.prices.copy()
-    if data.aux_prices is not None and not data.aux_prices.empty:
-        for col in data.aux_prices.columns:
-            prices[col] = data.aux_prices[col].reindex(prices.index).combine_first(
-                prices[col] if col in prices.columns else pd.Series(index=prices.index, dtype=float)
-            )
+    prices = panel_para_estrategia(data, config)
     prices = ensure_cash_series(prices, data.cash, config)
     decisions, betas = build_tactical_decisions(data, config, prices)
-    backtest = run_tactical_backtest(decisions, prices, data.market, config)
+    estrategia = crear_qbaa(
+        PanelEnMemoria(data.fundamentals),
+        modo="tactico",
+        universo=universo_desde_datos(data, config),
+        mercado=config.market_ticker,
+        benchmark=config.benchmark_ticker,
+        tickers_manga=tuple(config.bond_universe) + tuple(config.sector_universe),
+    )
+    pesos, _diagnostico = estrategia.generar_pesos(prices, config.strategy_params())
+    # El laboratorio táctico consume los mismos pesos que exportaría a FT.
+    backtest = run_tactical_backtest(decisions, prices, data.market, config, weights=pesos)
+    backtest.weights_history = pesos
     is_oos = split_is_oos(
         backtest.equity, backtest.benchmark, config.in_sample_end, config.trading_days
     )
